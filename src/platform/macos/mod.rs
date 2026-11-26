@@ -19,6 +19,7 @@ use core_graphics::geometry::CGSize;
 use dispatch::{Queue, QueuePriority};
 use objc::{
     class, msg_send,
+    rc::{StrongPtr, autoreleasepool},
     runtime::{BOOL, NO, Object, YES},
     sel, sel_impl,
 };
@@ -65,13 +66,15 @@ impl MediaControls {
 
     /// Set the current playback status.
     pub fn set_playback(&mut self, playback: MediaPlayback) -> Result<(), Error> {
-        unsafe { set_playback_status(playback) };
+        // The caller's thread may have no autorelease pool of its own.
+        autoreleasepool(|| unsafe { set_playback_status(playback) });
         Ok(())
     }
 
     /// Set the metadata of the currently playing media item.
     pub fn set_metadata(&mut self, metadata: MediaMetadata) -> Result<(), Error> {
-        unsafe { set_playback_metadata(metadata) };
+        // The caller's thread may have no autorelease pool of its own.
+        autoreleasepool(|| unsafe { set_playback_metadata(metadata) });
         Ok(())
     }
 
@@ -82,12 +85,12 @@ impl MediaControls {
     /// [`MediaControlEvent::SetShuffle`] request, publish the state the
     /// player actually accepted; the callback does not change it itself.
     pub fn set_shuffle(&mut self, shuffle: Option<bool>) -> Result<(), Error> {
-        unsafe {
+        autoreleasepool(|| unsafe {
             let command_center: Id = msg_send!(class!(MPRemoteCommandCenter), sharedCommandCenter);
             let command: Id = msg_send!(command_center, changeShuffleModeCommand);
             let _: () = msg_send!(command, setCurrentShuffleType: shuffle_type(shuffle));
             let _: () = msg_send!(command, setEnabled: if shuffle.is_some() { YES } else { NO });
-        }
+        });
         Ok(())
     }
 }
@@ -192,7 +195,7 @@ unsafe fn set_playback_metadata(metadata: MediaMetadata) {
         if let Some(cover_url) = metadata.cover_url {
             let cover_url = cover_url.to_owned();
             Queue::global(QueuePriority::Default).exec_async(move || {
-                load_and_set_playback_artwork(cover_url, prev_counter + 1);
+                autoreleasepool(|| load_and_set_playback_artwork(cover_url, prev_counter + 1));
             });
         }
     }
@@ -200,14 +203,12 @@ unsafe fn set_playback_metadata(metadata: MediaMetadata) {
 
 unsafe fn load_and_set_playback_artwork(url: String, for_counter: usize) {
     unsafe {
-        let (image, size) = load_image_from_url(&url);
-        let artwork = if image.is_null() {
-            std::ptr::null_mut()
-        } else {
-            mp_artwork(image, size)
-        };
+        // The artwork keeps the image; the dictionary it is put in keeps the artwork. Artwork made
+        // for metadata that is no longer shown is released here with its image.
+        let artwork = load_image_from_url(&url).map(|(image, size)| mp_artwork(image, size));
+        let artwork_ptr = artwork.as_deref().copied().unwrap_or(std::ptr::null_mut());
         if GLOBAL_METADATA_COUNTER.load(Ordering::SeqCst) == for_counter {
-            set_playback_artwork(artwork);
+            set_playback_artwork(artwork_ptr);
         }
     }
 }
@@ -404,6 +405,7 @@ unsafe fn ns_number(value: f64) -> Id {
     }
 }
 
+#[cfg(target_os = "macos")]
 unsafe fn ns_url(value: &str) -> Id {
     unsafe {
         let url: Id = msg_send!(class!(NSURL), URLWithString: ns_string(value));
@@ -411,14 +413,14 @@ unsafe fn ns_url(value: &str) -> Id {
     }
 }
 
+/// The image at `url` and its size, or `None` if there is none to load. The image is released
+/// when the value is dropped.
 #[cfg(target_os = "ios")]
-unsafe fn load_image_from_url(url: &str) -> (Id, CGSize) {
+unsafe fn load_image_from_url(url: &str) -> Option<(StrongPtr, CGSize)> {
     unsafe {
         // iOS can only load artwork from local files, not HTTP.
         let path = url.strip_prefix("file://").unwrap_or(url);
-        let Ok(image_data) = fs::read(path) else {
-            return (std::ptr::null_mut::<Object>(), CGSize::new(0.0, 0.0));
-        };
+        let image_data = fs::read(path).ok()?;
         let base64_data = base64::encode(image_data);
         let base64_ns_string = ns_string(&base64_data);
 
@@ -426,48 +428,57 @@ unsafe fn load_image_from_url(url: &str) -> (Id, CGSize) {
         let ns_data: Id = msg_send!(ns_data, initWithBase64EncodedString: base64_ns_string
                                               options: 0);
         if ns_data.is_null() {
-            return (std::ptr::null_mut::<Object>(), CGSize::new(0.0, 0.0));
+            return None;
         }
-        let image: Id = msg_send!(class!(UIImage), imageWithData: ns_data);
+        let ns_data = StrongPtr::new(ns_data);
+        let image: Id = msg_send!(class!(UIImage), imageWithData: *ns_data);
         if image.is_null() {
-            return (std::ptr::null_mut::<Object>(), CGSize::new(0.0, 0.0));
+            return None;
         }
         let size: CGSize = msg_send!(image, size);
-        (image, size)
+        // `imageWithData:` returns an image this code does not own.
+        Some((StrongPtr::retain(image), size))
     }
 }
 
+/// The image at `url` and its size, or `None` if there is none to load. The image is released
+/// when the value is dropped.
 #[cfg(target_os = "macos")]
-unsafe fn load_image_from_url(url: &str) -> (Id, CGSize) {
+unsafe fn load_image_from_url(url: &str) -> Option<(StrongPtr, CGSize)> {
     unsafe {
         let url = ns_url(url);
         let image: Id = msg_send!(class!(NSImage), alloc);
         let image: Id = msg_send!(image, initWithContentsOfURL: url);
         if image.is_null() {
-            return (std::ptr::null_mut(), CGSize::new(0.0, 0.0));
+            return None;
         }
-        let size: CGSize = msg_send!(image, size);
-        (image, CGSize::new(size.width, size.height))
+        let image = StrongPtr::new(image);
+        let size: CGSize = msg_send!(*image, size);
+        Some((image, CGSize::new(size.width, size.height)))
     }
 }
 
+/// An artwork of `image`, which the artwork keeps. The artwork is released when the value is
+/// dropped.
 #[cfg(target_os = "ios")]
-unsafe fn mp_artwork(image: Id, bounds: CGSize) -> Id {
+unsafe fn mp_artwork(image: StrongPtr, _bounds: CGSize) -> StrongPtr {
     unsafe {
         let artwork: Id = msg_send!(class!(MPMediaItemArtwork), alloc);
-        let artwork: Id = msg_send!(artwork, initWithImage: image);
-        artwork
+        let artwork: Id = msg_send!(artwork, initWithImage: *image);
+        StrongPtr::new(artwork)
     }
 }
 
+/// An artwork of `image`. Its request handler owns the image, so the image lives as long as the
+/// artwork may ask for it. The artwork is released when the value is dropped.
 #[cfg(target_os = "macos")]
-unsafe fn mp_artwork(image: Id, bounds: CGSize) -> Id {
+unsafe fn mp_artwork(image: StrongPtr, bounds: CGSize) -> StrongPtr {
     unsafe {
-        let handler = ConcreteBlock::new(move |_size: CGSize| -> Id { image }).copy();
+        let handler = ConcreteBlock::new(move |_size: CGSize| -> Id { *image }).copy();
         let artwork: Id = msg_send!(class!(MPMediaItemArtwork), alloc);
         let artwork: Id = msg_send!(artwork, initWithBoundsSize: bounds
-                                             requestHandler: handler);
-        artwork
+                                             requestHandler: &*handler);
+        StrongPtr::new(artwork)
     }
 }
 
