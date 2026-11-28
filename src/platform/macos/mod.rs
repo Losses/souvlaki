@@ -7,7 +7,7 @@ use std::fs;
 use std::{
     ffi::CString,
     sync::{
-        Arc,
+        Arc, Once,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -159,20 +159,59 @@ unsafe fn set_playback_status(playback: MediaPlayback) {
 }
 
 static GLOBAL_METADATA_COUNTER: AtomicUsize = AtomicUsize::new(1);
+static NOW_PLAYING_LOCK: AtomicUsize = AtomicUsize::new(0);
+static INITIALIZE_NOW_PLAYING_LOCK: Once = Once::new();
+
+struct NowPlayingLockGuard(Id);
+
+impl Drop for NowPlayingLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _: () = msg_send!(self.0, unlock);
+        }
+    }
+}
+
+fn now_playing_lock() -> Id {
+    INITIALIZE_NOW_PLAYING_LOCK.call_once(|| unsafe {
+        let lock: Id = msg_send!(class!(NSLock), new);
+        assert!(!lock.is_null());
+        NOW_PLAYING_LOCK.store(lock as usize, Ordering::SeqCst);
+    });
+    NOW_PLAYING_LOCK.load(Ordering::SeqCst) as Id
+}
+
+unsafe fn lock_now_playing() -> NowPlayingLockGuard {
+    unsafe {
+        let lock = now_playing_lock();
+        let _: () = msg_send!(lock, lock);
+        NowPlayingLockGuard(lock)
+    }
+}
 
 unsafe fn set_playback_metadata(metadata: MediaMetadata) {
     unsafe {
-        let prev_counter = GLOBAL_METADATA_COUNTER.fetch_add(1, Ordering::SeqCst);
         let media_center: Id = msg_send!(class!(MPNowPlayingInfoCenter), defaultCenter);
+        let _guard = lock_now_playing();
+        let prev_counter = GLOBAL_METADATA_COUNTER.fetch_add(1, Ordering::SeqCst);
         let now_playing: Id = msg_send!(class!(NSMutableDictionary), dictionary);
-        if metadata.cover_url.is_some() {
-            let previous: Id = msg_send!(media_center, nowPlayingInfo);
-            if !previous.is_null() {
-                let artwork: Id = msg_send!(previous, objectForKey: MPMediaItemPropertyArtwork);
+        let prev_now_playing: Id = msg_send!(media_center, nowPlayingInfo);
+        if !prev_now_playing.is_null() {
+            if metadata.cover_url.is_some() {
+                let artwork: Id =
+                    msg_send!(prev_now_playing, objectForKey: MPMediaItemPropertyArtwork);
                 if !artwork.is_null() {
                     let _: () = msg_send!(now_playing, setObject: artwork
                                                        forKey: MPMediaItemPropertyArtwork);
                 }
+            }
+            let progress: Id = msg_send!(
+                prev_now_playing,
+                objectForKey: MPNowPlayingInfoPropertyElapsedPlaybackTime
+            );
+            if !progress.is_null() {
+                let _: () = msg_send!(now_playing, setObject: progress
+                                                   forKey: MPNowPlayingInfoPropertyElapsedPlaybackTime);
             }
         }
         if let Some(title) = metadata.title {
@@ -191,13 +230,13 @@ unsafe fn set_playback_metadata(metadata: MediaMetadata) {
             let _: () = msg_send!(now_playing, setObject: ns_number(duration.as_secs_f64())
                                                   forKey: MPMediaItemPropertyPlaybackDuration);
         }
-        let _: () = msg_send!(media_center, setNowPlayingInfo: now_playing);
         if let Some(cover_url) = metadata.cover_url {
             let cover_url = cover_url.to_owned();
             Queue::global(QueuePriority::Default).exec_async(move || {
                 autoreleasepool(|| load_and_set_playback_artwork(cover_url, prev_counter + 1));
             });
         }
+        let _: () = msg_send!(media_center, setNowPlayingInfo: now_playing);
     }
 }
 
@@ -207,15 +246,17 @@ unsafe fn load_and_set_playback_artwork(url: String, for_counter: usize) {
         // for metadata that is no longer shown is released here with its image.
         let artwork = load_image_from_url(&url).map(|(image, size)| mp_artwork(image, size));
         let artwork_ptr = artwork.as_deref().copied().unwrap_or(std::ptr::null_mut());
-        if GLOBAL_METADATA_COUNTER.load(Ordering::SeqCst) == for_counter {
-            set_playback_artwork(artwork_ptr);
-        }
+        set_playback_artwork(artwork_ptr, for_counter);
     }
 }
 
-unsafe fn set_playback_artwork(artwork: Id) {
+unsafe fn set_playback_artwork(artwork: Id, for_counter: usize) {
     unsafe {
         let media_center: Id = msg_send!(class!(MPNowPlayingInfoCenter), defaultCenter);
+        let _guard = lock_now_playing();
+        if GLOBAL_METADATA_COUNTER.load(Ordering::SeqCst) != for_counter {
+            return;
+        }
         let now_playing: Id = msg_send!(class!(NSMutableDictionary), dictionary);
         let prev_now_playing: Id = msg_send!(media_center, nowPlayingInfo);
         let _: () = msg_send!(now_playing, addEntriesFromDictionary: prev_now_playing);
@@ -232,6 +273,7 @@ unsafe fn set_playback_artwork(artwork: Id) {
 unsafe fn set_playback_progress(progress: Duration) {
     unsafe {
         let media_center: Id = msg_send!(class!(MPNowPlayingInfoCenter), defaultCenter);
+        let _guard = lock_now_playing();
         let now_playing: Id = msg_send!(class!(NSMutableDictionary), dictionary);
         let prev_now_playing: Id = msg_send!(media_center, nowPlayingInfo);
         let _: () = msg_send!(now_playing, addEntriesFromDictionary: prev_now_playing);

@@ -6,12 +6,15 @@
 //! is the only one that makes them in this process, and each holds its image through its
 //! request handler, so an artwork that is never deallocated keeps its image as well.
 
+mod now_playing_fixture;
+
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use core_graphics::geometry::CGSize;
+use now_playing_fixture::PNG;
 use objc::rc::{StrongPtr, autoreleasepool};
 use objc::runtime::{
     Class, Imp, NO, Object, Sel, class_addMethod, class_getInstanceMethod,
@@ -60,7 +63,7 @@ fn count_artworks() {
                 metaclass as *mut Class,
                 sel!(alloc),
                 counted,
-                b"@@:\0".as_ptr().cast()
+                c"@@:".as_ptr()
             ) != NO,
             "MPMediaItemArtwork has an alloc of its own"
         );
@@ -73,7 +76,7 @@ fn count_artworks() {
                 artwork as *const Class as *mut Class,
                 sel!(dealloc),
                 counted,
-                b"v@:\0".as_ptr().cast()
+                c"v@:".as_ptr()
             ) != NO,
             "MPMediaItemArtwork has a dealloc of its own"
         );
@@ -94,15 +97,6 @@ unsafe fn shown(key: *mut Object) -> *mut Object {
         msg_send![info, objectForKey: key]
     }
 }
-
-/// A one pixel PNG.
-const PNG: [u8; 67] = [
-    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
-    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
-    0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00, 0x01, 0x00, 0x00,
-    0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
-    0x42, 0x60, 0x82,
-];
 
 fn wait_for(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
